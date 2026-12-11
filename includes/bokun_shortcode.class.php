@@ -1144,7 +1144,7 @@ if( !class_exists ( 'BOKUN_Shortcode' ) ) {
                 $partner_page_url = '';
                 if (!empty($partner_page_id)) {
                     $partner_page_url = sprintf(
-                        'https://extranet.ciaoflorence.it/en/tourDetails/%s',
+                        'https://extranetv2.ciaoflorence.it/en/tourDetails/%s',
                         rawurlencode($partner_page_id)
                     );
                 }
