@@ -889,6 +889,13 @@ if( !class_exists ( 'BOKUN_Shortcode' ) ) {
                 ? bokun_can_send_booking_message()
                 : (is_user_logged_in() && (current_user_can('edit_others_posts') || current_user_can('manage_options')));
 
+            $message_counts = array();
+            if ($user_can_send_message && function_exists('bokun_booking_message_counts') && !empty($query->posts)) {
+                $message_counts = bokun_booking_message_counts(array_map(static function ($p) {
+                    return ($p instanceof WP_Post) ? $p->ID : (int) $p;
+                }, $query->posts));
+            }
+
             while ($query->have_posts()) {
                 $query->the_post();
 
@@ -1498,11 +1505,19 @@ if( !class_exists ( 'BOKUN_Shortcode' ) ) {
                                     data-message-product="<?php echo esc_attr($product_title); ?>"
                                     data-message-reference="<?php echo esc_attr($external_ref); ?>"
                                     data-message-viator="<?php echo esc_url($viator_url); ?>"
+                                    data-message-count="<?php echo esc_attr((int) ($message_counts[$post_id] ?? 0)); ?>"
                                 >
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
                                         <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path>
                                     </svg>
                                     <span><?php esc_html_e('Message client', 'BOKUN_txt_domain'); ?></span>
+                                    <?php $message_count = (int) ($message_counts[$post_id] ?? 0); ?>
+                                    <span
+                                        class="bokun-booking-dashboard__message-count"
+                                        data-dashboard-message-count
+                                        title="<?php echo esc_attr(sprintf(_n('%d earlier message', '%d earlier messages', $message_count, 'BOKUN_txt_domain'), $message_count)); ?>"
+                                        <?php if ($message_count < 1) : ?>hidden<?php endif; ?>
+                                    ><?php echo esc_html($message_count); ?></span>
                                 </button>
                             <?php endif; ?>
 
@@ -1963,6 +1978,17 @@ if( !class_exists ( 'BOKUN_Shortcode' ) ) {
                     data-text-sent="<?php esc_attr_e('Message sent.', 'BOKUN_txt_domain'); ?>"
                     data-text-error="<?php esc_attr_e('The message could not be sent. Please try again.', 'BOKUN_txt_domain'); ?>"
                     data-text-empty="<?php esc_attr_e('Please write a message before sending.', 'BOKUN_txt_domain'); ?>"
+                    data-text-history-loading="<?php esc_attr_e('Loading earlier messages…', 'BOKUN_txt_domain'); ?>"
+                    data-text-history-empty="<?php esc_attr_e('No earlier messages with this client.', 'BOKUN_txt_domain'); ?>"
+                    data-text-history-error="<?php esc_attr_e('Earlier messages could not be loaded.', 'BOKUN_txt_domain'); ?>"
+                    data-text-kind-customer="<?php esc_attr_e('From client', 'BOKUN_txt_domain'); ?>"
+                    data-text-kind-dashboard="<?php esc_attr_e('Sent from dashboard', 'BOKUN_txt_domain'); ?>"
+                    data-text-kind-outgoing="<?php esc_attr_e('Sent from inbox', 'BOKUN_txt_domain'); ?>"
+                    data-text-kind-other="<?php esc_attr_e('Email', 'BOKUN_txt_domain'); ?>"
+                    data-text-latest="<?php esc_attr_e('Latest', 'BOKUN_txt_domain'); ?>"
+                    data-text-by="<?php esc_attr_e('by', 'BOKUN_txt_domain'); ?>"
+                    data-text-show-more="<?php esc_attr_e('Show full message', 'BOKUN_txt_domain'); ?>"
+                    data-text-show-less="<?php esc_attr_e('Show less', 'BOKUN_txt_domain'); ?>"
                     data-text-no-email="<?php esc_attr_e('No contact email is stored for this booking. Use the Viator conversation link instead.', 'BOKUN_txt_domain'); ?>"
                     hidden
                     aria-hidden="true"
@@ -1980,6 +2006,14 @@ if( !class_exists ( 'BOKUN_Shortcode' ) ) {
                             <span class="bokun-booking-dashboard__message-recipient-value" data-dashboard-message-recipient></span>
                         </p>
                         <p class="bokun-booking-dashboard__message-no-email" data-dashboard-message-no-email hidden role="alert"></p>
+                        <section class="bokun-booking-dashboard__message-history" data-dashboard-message-history aria-label="<?php esc_attr_e('Earlier messages', 'BOKUN_txt_domain'); ?>">
+                            <h4 class="bokun-booking-dashboard__message-history-title">
+                                <?php esc_html_e('Earlier messages', 'BOKUN_txt_domain'); ?>
+                                <span class="bokun-booking-dashboard__message-history-count" data-dashboard-message-history-count></span>
+                            </h4>
+                            <p class="bokun-booking-dashboard__message-history-state" data-dashboard-message-history-state role="status" aria-live="polite"></p>
+                            <ol class="bokun-booking-dashboard__message-history-list" data-dashboard-message-history-list></ol>
+                        </section>
                         <div class="bokun-booking-dashboard__message-field">
                             <label for="<?php echo esc_attr($message_type_id); ?>"><?php esc_html_e('Type of message', 'BOKUN_txt_domain'); ?></label>
                             <select id="<?php echo esc_attr($message_type_id); ?>" class="bokun-booking-dashboard__message-select" data-dashboard-message-type>
@@ -2732,6 +2766,157 @@ if( !class_exists ( 'BOKUN_Shortcode' ) ) {
                     var messageStatus = messageDialog ? messageDialog.querySelector('[data-dashboard-message-status]') : null;
                     var messageSendButton = messageDialog ? messageDialog.querySelector('[data-dashboard-message-send]') : null;
                     var messageViatorLink = messageDialog ? messageDialog.querySelector('[data-dashboard-message-viator]') : null;
+                    var historyState = messageDialog ? messageDialog.querySelector('[data-dashboard-message-history-state]') : null;
+                    var historyList = messageDialog ? messageDialog.querySelector('[data-dashboard-message-history-list]') : null;
+                    var historyCount = messageDialog ? messageDialog.querySelector('[data-dashboard-message-history-count]') : null;
+                    var historyRequest = 0;
+
+                    function historyText(key, fallback) {
+                        return (messageDialog && messageDialog.getAttribute('data-text-' + key)) || fallback;
+                    }
+
+                    function setButtonCount(button, count) {
+                        if (!button) {
+                            return;
+                        }
+                        button.setAttribute('data-message-count', String(count));
+                        var badge = button.querySelector('[data-dashboard-message-count]');
+                        if (badge) {
+                            badge.textContent = String(count);
+                            if (count > 0) {
+                                badge.removeAttribute('hidden');
+                            } else {
+                                badge.setAttribute('hidden', '');
+                            }
+                        }
+                    }
+
+                    // Builds each entry with textContent only: message bodies are
+                    // client-written email text and are never parsed as HTML.
+                    function renderHistory(items) {
+                        if (!historyList) {
+                            return;
+                        }
+                        historyList.textContent = '';
+                        items = Array.isArray(items) ? items : [];
+                        if (historyCount) {
+                            historyCount.textContent = items.length ? '(' + items.length + ')' : '';
+                        }
+                        if (historyState) {
+                            historyState.textContent = items.length ? '' : historyText('history-empty', 'No earlier messages with this client.');
+                        }
+                        items.forEach(function (item, index) {
+                            var kind = ['customer', 'dashboard', 'outgoing'].indexOf(item.kind) !== -1 ? item.kind : 'other';
+                            var li = document.createElement('li');
+                            li.className = 'bokun-booking-dashboard__message-history-item bokun-booking-dashboard__message-history-item--' + kind;
+
+                            var meta = document.createElement('div');
+                            meta.className = 'bokun-booking-dashboard__message-history-meta';
+                            var tag = document.createElement('span');
+                            tag.className = 'bokun-booking-dashboard__message-history-tag';
+                            tag.textContent = historyText('kind-' + kind, kind);
+                            meta.appendChild(tag);
+                            if (index === 0) {
+                                var latest = document.createElement('span');
+                                latest.className = 'bokun-booking-dashboard__message-history-latest';
+                                latest.textContent = historyText('latest', 'Latest');
+                                meta.appendChild(latest);
+                            }
+                            var when = document.createElement('time');
+                            when.className = 'bokun-booking-dashboard__message-history-date';
+                            when.textContent = item.date || '';
+                            if (item.at) {
+                                when.setAttribute('datetime', new Date(item.at * 1000).toISOString());
+                            }
+                            meta.appendChild(when);
+                            if (item.by) {
+                                var by = document.createElement('span');
+                                by.className = 'bokun-booking-dashboard__message-history-by';
+                                by.textContent = historyText('by', 'by') + ' ' + item.by;
+                                meta.appendChild(by);
+                            }
+                            li.appendChild(meta);
+
+                            if (item.subject) {
+                                var subject = document.createElement('p');
+                                subject.className = 'bokun-booking-dashboard__message-history-subject';
+                                subject.textContent = item.subject;
+                                li.appendChild(subject);
+                            }
+                            if (item.body) {
+                                var body = document.createElement('p');
+                                body.className = 'bokun-booking-dashboard__message-history-body is-collapsed';
+                                body.textContent = item.body;
+                                li.appendChild(body);
+                                if (item.body.length > 280 || item.body.split('\n').length > 5) {
+                                    var toggle = document.createElement('button');
+                                    toggle.type = 'button';
+                                    toggle.className = 'bokun-booking-dashboard__message-history-toggle';
+                                    toggle.textContent = historyText('show-more', 'Show full message');
+                                    toggle.addEventListener('click', function () {
+                                        var collapsed = body.classList.toggle('is-collapsed');
+                                        toggle.textContent = collapsed ? historyText('show-more', 'Show full message') : historyText('show-less', 'Show less');
+                                    });
+                                    li.appendChild(toggle);
+                                } else {
+                                    body.classList.remove('is-collapsed');
+                                }
+                            }
+                            if (item.note) {
+                                var note = document.createElement('p');
+                                note.className = 'bokun-booking-dashboard__message-history-note';
+                                note.textContent = item.note;
+                                li.appendChild(note);
+                            }
+                            historyList.appendChild(li);
+                        });
+                    }
+
+                    function loadHistory(button) {
+                        var ajax = window.bbm_ajax || {};
+                        var request = ++historyRequest;
+                        if (historyList) {
+                            historyList.textContent = '';
+                        }
+                        if (historyCount) {
+                            historyCount.textContent = '';
+                        }
+                        if (historyState) {
+                            historyState.textContent = historyText('history-loading', 'Loading earlier messages…');
+                        }
+                        if (!ajax.ajax_url || !ajax.send_message_nonce || !messageCurrent.booking) {
+                            if (historyState) {
+                                historyState.textContent = historyText('history-error', 'Earlier messages could not be loaded.');
+                            }
+                            return;
+                        }
+                        fetch(ajax.ajax_url, {
+                            method: 'POST',
+                            credentials: 'same-origin',
+                            headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+                            body: [
+                                'action=bokun_booking_message_history',
+                                'security=' + encodeURIComponent(ajax.send_message_nonce),
+                                'booking_id=' + encodeURIComponent(messageCurrent.booking)
+                            ].join('&')
+                        }).then(function (response) {
+                            return response.json();
+                        }).then(function (result) {
+                            if (request !== historyRequest) {
+                                return;
+                            }
+                            if (result && result.success && result.data) {
+                                renderHistory(result.data.history);
+                                setButtonCount(button, (result.data.history || []).length);
+                            } else if (historyState) {
+                                historyState.textContent = (result && result.data && result.data.message) || historyText('history-error', 'Earlier messages could not be loaded.');
+                            }
+                        }).catch(function () {
+                            if (request === historyRequest && historyState) {
+                                historyState.textContent = historyText('history-error', 'Earlier messages could not be loaded.');
+                            }
+                        });
+                    }
 
                     var messageTemplates = {};
                     if (messageDialog) {
@@ -2853,6 +3038,8 @@ if( !class_exists ( 'BOKUN_Shortcode' ) ) {
                             messageOverlay.setAttribute('aria-hidden', 'false');
                         }
 
+                        loadHistory(button);
+
                         messageDialog.focus();
                     }
 
@@ -2950,6 +3137,10 @@ if( !class_exists ( 'BOKUN_Shortcode' ) ) {
                                 return;
                             }
                             if (result && result.success) {
+                                if (result.data && Array.isArray(result.data.history)) {
+                                    renderHistory(result.data.history);
+                                    setButtonCount(messageLastFocus, result.data.history.length);
+                                }
                                 var sentText = (result.data && result.data.message) ? result.data.message : messageTexts.sent;
                                 setMessageStatus(sentText, 'success');
                                 window.setTimeout(function () {

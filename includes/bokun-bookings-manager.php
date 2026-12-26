@@ -4177,11 +4177,272 @@ function bokun_send_booking_message() {
 
     bokun_record_booking_history($post_id, $booking_id, 'message-sent', true);
 
+    // Keep the text of every dashboard message so the composer can show it as
+    // part of the booking's message history. One meta row per message, so two
+    // concurrent sends never overwrite each other.
+    $actor = function_exists('bokun_get_booking_history_actor_details') ? bokun_get_booking_history_actor_details() : array();
+    add_post_meta($post_id, BOKUN_SENT_MESSAGE_META, array(
+        'at'        => time(),
+        'type'      => $message_type,
+        'subject'   => $subject,
+        'body'      => $message_body,
+        'recipient' => $recipient,
+        'by'        => isset($actor['user_name']) ? (string) $actor['user_name'] : '',
+    ));
+
     wp_send_json_success(array(
         'message'   => __('Message sent to the client.', 'bokun-bookings-manager'),
         'recipient' => $recipient,
+        'history'   => bokun_booking_message_history($post_id),
     ));
     wp_die();
+}
+
+if (!defined('BOKUN_SENT_MESSAGE_META')) {
+    define('BOKUN_SENT_MESSAGE_META', '_bokun_sent_message');
+}
+
+/**
+ * Resolve a booking post from its Bókun confirmation code.
+ */
+function bokun_find_booking_post_by_code($booking_code) {
+    if ('' === $booking_code) {
+        return 0;
+    }
+    $ids = get_posts(array(
+        'post_type'      => 'bokun_booking',
+        'post_status'    => 'publish',
+        'posts_per_page' => 1,
+        'fields'         => 'ids',
+        'no_found_rows'  => true,
+        'meta_query'     => array(array('key' => '_confirmation_code', 'value' => $booking_code, 'compare' => '=')),
+    ));
+    return $ids ? (int) $ids[0] : 0;
+}
+
+/** The Viator reference used by the Messages inbox ("BR-" prefix removed). */
+function bokun_booking_message_reference($post_id) {
+    $ref = get_post_meta($post_id, '_external_booking_reference', true);
+    $ref = is_scalar($ref) ? trim((string) $ref) : '';
+    return preg_replace('/^BR-/i', '', $ref);
+}
+
+/** Whether the Messages inbox tables exist on this site. */
+function bokun_booking_messages_tables_ready() {
+    return class_exists('BOKUN_Messages') && '2' === (string) get_option('bokun_messages_db_version');
+}
+
+/**
+ * Every earlier message for one booking, newest first:
+ * - messages sent from the dashboard composer (with their text),
+ * - client and outgoing emails in the Messages inbox for this booking,
+ * - older dashboard sends recorded before message text was kept.
+ *
+ * Each item: kind, at (unix), date (display), subject, body, by, note.
+ */
+function bokun_booking_message_history($post_id) {
+    global $wpdb;
+    $post_id = (int) $post_id;
+    $items   = array();
+    $date_format = 'j M Y, H:i';
+
+    // 1) Dashboard sends with text.
+    $sent_bodies = array();
+    $sent_times  = array();
+    foreach ((array) get_post_meta($post_id, BOKUN_SENT_MESSAGE_META) as $entry) {
+        if (!is_array($entry) || empty($entry['at'])) {
+            continue;
+        }
+        $at = (int) $entry['at'];
+        $body = isset($entry['body']) ? (string) $entry['body'] : '';
+        $sent_times[]  = $at;
+        $sent_bodies[] = bokun_normalize_message_text($body);
+        $items[] = array(
+            'kind'    => 'dashboard',
+            'at'      => $at,
+            'subject' => isset($entry['subject']) ? (string) $entry['subject'] : '',
+            'body'    => $body,
+            'by'      => isset($entry['by']) ? (string) $entry['by'] : '',
+            'note'    => '',
+        );
+    }
+
+    // 2) Messages inbox (client emails and replies) for this booking.
+    $reference = bokun_booking_message_reference($post_id);
+    if ('' !== $reference && bokun_booking_messages_tables_ready()) {
+        $conversations = $wpdb->get_results($wpdb->prepare(
+            'SELECT * FROM ' . BOKUN_Messages::table('conversations') . ' WHERE reference=%s',
+            $reference
+        ), ARRAY_A);
+        foreach ((array) $conversations as $conversation) {
+            // Same booking-matching rule as the inbox, so a reference reused by
+            // another business never leaks into this booking.
+            $accounts = BOKUN_Messages::accounts();
+            if (!isset($accounts[$conversation['account']]) || !in_array($post_id, BOKUN_Messages::match_booking($conversation), true)) {
+                continue;
+            }
+            foreach (BOKUN_Messages::messages((int) $conversation['id']) as $message) {
+                $kind = 'customer' === $message['kind'] ? 'customer' : ('outgoing' === $message['kind'] ? 'outgoing' : 'other');
+                // A dashboard send can also land in the mailbox's Sent folder;
+                // show it once.
+                if ('outgoing' === $kind && in_array(bokun_normalize_message_text($message['body']), $sent_bodies, true)) {
+                    continue;
+                }
+                $items[] = array(
+                    'kind'    => $kind,
+                    'at'      => (int) strtotime($message['sent_at'] . ' UTC'),
+                    'subject' => (string) $message['subject'],
+                    'body'    => (string) $message['body'],
+                    'by'      => '',
+                    'note'    => (!$message['trusted'] || $message['review_reason']) ? __('Sender not verified', 'bokun-bookings-manager') : '',
+                );
+            }
+        }
+    }
+
+    // 3) Older dashboard sends (logged before message text was saved).
+    if (function_exists('bokun_booking_history_table_exists') && bokun_booking_history_table_exists()) {
+        $rows = $wpdb->get_results($wpdb->prepare(
+            'SELECT created_at, user_name FROM ' . $wpdb->prefix . "bokun_booking_history WHERE post_id=%d AND action_type='message-sent'",
+            $post_id
+        ), ARRAY_A);
+        $tz = wp_timezone();
+        foreach ((array) $rows as $row) {
+            try {
+                $at = (new DateTimeImmutable($row['created_at'], $tz))->getTimestamp();
+            } catch (Exception $e) {
+                continue;
+            }
+            $covered = false;
+            foreach ($sent_times as $sent_at) {
+                if (abs($sent_at - $at) <= 300) {
+                    $covered = true;
+                    break;
+                }
+            }
+            if ($covered) {
+                continue;
+            }
+            $items[] = array(
+                'kind'    => 'dashboard',
+                'at'      => $at,
+                'subject' => '',
+                'body'    => '',
+                'by'      => (string) $row['user_name'],
+                'note'    => __('Message text was not saved for messages sent before this update.', 'bokun-bookings-manager'),
+            );
+        }
+    }
+
+    usort($items, static function ($a, $b) {
+        return $b['at'] <=> $a['at'];
+    });
+    foreach ($items as &$item) {
+        $item['date'] = $item['at'] ? wp_date($date_format, $item['at']) : '';
+    }
+    unset($item);
+
+    return $items;
+}
+
+/**
+ * The Messages inbox rule for whether a booking belongs to a business
+ * (mirrors BOKUN_Messages::match_booking for one known booking).
+ */
+function bokun_booking_belongs_to_message_account($post_id, array $account) {
+    $context = get_post_meta($post_id, '_bokun_import_context', true);
+    $vendor  = get_post_meta($post_id, 'productBookings_0_vendor_title', true);
+    if (!empty($account['context']) && $context === $account['context']) {
+        return true;
+    }
+    return !$context && in_array($vendor, (array) ($account['vendors'] ?? array()), true);
+}
+
+function bokun_normalize_message_text($text) {
+    return trim(preg_replace('/\s+/u', ' ', (string) $text));
+}
+
+/**
+ * How many earlier messages each booking has, for the grid button badge.
+ * Three queries in total, whatever the number of bookings.
+ *
+ * @param int[] $post_ids
+ * @return array<int,int>
+ */
+function bokun_booking_message_counts(array $post_ids) {
+    global $wpdb;
+    $post_ids = array_values(array_unique(array_filter(array_map('intval', $post_ids))));
+    $counts = array_fill_keys($post_ids, 0);
+    if (!$post_ids) {
+        return $counts;
+    }
+    $in = implode(',', $post_ids);
+
+    // Dashboard sends: the larger of saved texts and logged sends (each new
+    // send writes both).
+    $saved = array();
+    foreach ((array) $wpdb->get_results($wpdb->prepare("SELECT post_id, COUNT(*) AS n FROM {$wpdb->postmeta} WHERE meta_key=%s AND post_id IN ($in) GROUP BY post_id", BOKUN_SENT_MESSAGE_META), ARRAY_A) as $row) {
+        $saved[(int) $row['post_id']] = (int) $row['n'];
+    }
+    $logged = array();
+    if (function_exists('bokun_booking_history_table_exists') && bokun_booking_history_table_exists()) {
+        foreach ((array) $wpdb->get_results("SELECT post_id, COUNT(*) AS n FROM {$wpdb->prefix}bokun_booking_history WHERE action_type='message-sent' AND post_id IN ($in) GROUP BY post_id", ARRAY_A) as $row) {
+            $logged[(int) $row['post_id']] = (int) $row['n'];
+        }
+    }
+    foreach ($post_ids as $id) {
+        $counts[$id] = max($saved[$id] ?? 0, $logged[$id] ?? 0);
+    }
+
+    // Inbox messages, by reference.
+    if (bokun_booking_messages_tables_ready()) {
+        $by_reference = array();
+        foreach ($post_ids as $id) {
+            $ref = bokun_booking_message_reference($id);
+            if ('' !== $ref) {
+                $by_reference[$ref][] = $id;
+            }
+        }
+        if ($by_reference) {
+            $placeholders = implode(',', array_fill(0, count($by_reference), '%s'));
+            $rows = $wpdb->get_results($wpdb->prepare(
+                'SELECT c.reference, c.account, COUNT(m.id) AS n FROM ' . BOKUN_Messages::table('conversations') . ' c JOIN ' . BOKUN_Messages::table('messages') . " m ON m.conversation_id=c.id WHERE c.reference IN ($placeholders) GROUP BY c.reference, c.account",
+                array_keys($by_reference)
+            ), ARRAY_A);
+            $accounts = BOKUN_Messages::accounts();
+            foreach ((array) $rows as $row) {
+                if (!isset($accounts[$row['account']])) {
+                    continue;
+                }
+                foreach ($by_reference[$row['reference']] ?? array() as $id) {
+                    if (bokun_booking_belongs_to_message_account($id, $accounts[$row['account']])) {
+                        $counts[$id] += (int) $row['n'];
+                    }
+                }
+            }
+        }
+    }
+
+    return $counts;
+}
+
+add_action('wp_ajax_bokun_booking_message_history', 'bokun_booking_message_history_ajax');
+add_action('wp_ajax_nopriv_bokun_booking_message_history', 'bokun_booking_message_history_ajax');
+
+// Earlier messages for the composer. Same access rule as sending.
+function bokun_booking_message_history_ajax() {
+    if (!check_ajax_referer('bokun_send_message_nonce', 'security', false)) {
+        wp_send_json_error(array('message' => __('Your session has expired. Please refresh the page and try again.', 'bokun-bookings-manager')));
+    }
+    if (!bokun_can_send_booking_message()) {
+        wp_send_json_error(array('message' => __('You are not allowed to view messages for this booking.', 'bokun-bookings-manager')));
+    }
+    $booking_id = isset($_POST['booking_id']) ? sanitize_text_field(wp_unslash($_POST['booking_id'])) : '';
+    $post_id = bokun_find_booking_post_by_code($booking_id);
+    if (!$post_id) {
+        wp_send_json_error(array('message' => __('Booking not found.', 'bokun-bookings-manager')));
+    }
+    wp_send_json_success(array('history' => bokun_booking_message_history($post_id)));
 }
 
 // Function to process price categories and save to fixed fields
