@@ -65,7 +65,7 @@ try:
     environment = os.environ.copy()
     environment.update(BOKUN_TESTS_ALLOWED="1", BOKUN_TEST_WORDPRESS_DIR=str(wordpress), BOKUN_TEST_DATABASE=str(runtime / "base.sqlite"))
     run_php("initialize.php", environment)
-    for suite in ("focus.php", "imports.php", "assets.php"):
+    for suite in ("focus.php", "imports.php", "assets.php", "message-history.php"):
         database = runtime / (suite + ".sqlite")
         with sqlite3.connect(runtime / "base.sqlite") as source, sqlite3.connect(database) as destination:
             source.backup(destination)
