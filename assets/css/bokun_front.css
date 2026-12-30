@@ -2153,3 +2153,17 @@ body.bokun-dashboard-modal-open {
     grid-template-columns: 1fr;
   }
 }
+
+/* A Viator email gives another travel date than Bókun. */
+.bokun-booking-dashboard .bokun-booking-dashboard__date-mismatch {
+  display: block;
+  margin-top: 0.35rem;
+  padding: 0.3rem 0.55rem;
+  border: 1px solid #f59e0b;
+  border-radius: 0.5rem;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
