@@ -34,6 +34,8 @@ offline. Keep `--ignore-scripts`; no dependency lifecycle scripts are required.
   unsaved edits, draft history, foreground locking, approval invalidation,
   analysis-only recommendations, and cross-business navigation. It asserts that
   no send request occurs.
+- `wordpress/viator-date.php`: reading Viator's travel-date lines and flagging
+  a booking whose newest verified Viator email gives another date than Bókun.
 - `github-sync-security.php`: isolated GitHub updater secret-handling and
   authenticated download checks.
 - `analytics-ui.cjs`: renders the real PHP Analytics panel with synthetic rows

@@ -4426,6 +4426,89 @@ function bokun_booking_message_counts(array $post_ids) {
     return $counts;
 }
 
+/**
+ * The travel date a Viator email states, as Y-m-d, or '' when it states none.
+ *
+ * Reads the "Travel Date:" line of Viator's booking notices and customer care
+ * emails, and the "Travel date/Pax:" line of guest messages relayed by Viator.
+ */
+function bokun_viator_email_travel_date($text) {
+    if (!preg_match('/Travel\s+date(?:\s*\/\s*Pax)?\s*:\s*([^|\r\n]+)/i', (string) $text, $match)) {
+        return '';
+    }
+    $value = trim(preg_replace('/\s+-\s+\d.*$/s', '', trim($match[1])));
+    $value = trim(preg_replace('/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\.?,?\s+/i', '', $value));
+    $utc = new DateTimeZone('UTC');
+    foreach (array('M j, Y', 'M d, Y', 'F j, Y', 'j F Y', 'j M Y', 'd F Y', 'd M Y') as $format) {
+        $date = DateTimeImmutable::createFromFormat('!' . $format, $value, $utc);
+        if ($date && 0 === strcasecmp($date->format($format), $value)) {
+            return $date->format('Y-m-d');
+        }
+    }
+    return '';
+}
+
+/**
+ * Bookings whose newest verified Viator email gives a different travel date
+ * than the one imported from Bókun. This catches a Viator amendment that never
+ * reached Bókun, which the booking import cannot see on its own.
+ *
+ * @param int[] $post_ids
+ * @return array<int,array{date:string,at:int}> Viator's date (Y-m-d) and when that email arrived.
+ */
+function bokun_booking_viator_date_mismatches(array $post_ids) {
+    global $wpdb;
+    $post_ids = array_values(array_unique(array_filter(array_map('intval', $post_ids))));
+    if (!$post_ids || !bokun_booking_messages_tables_ready()) {
+        return array();
+    }
+    $by_reference = array();
+    foreach ($post_ids as $id) {
+        $ref = bokun_booking_message_reference($id);
+        if ('' !== $ref) {
+            $by_reference[$ref][] = $id;
+        }
+    }
+    if (!$by_reference) {
+        return array();
+    }
+    $placeholders = implode(',', array_fill(0, count($by_reference), '%s'));
+    $rows = $wpdb->get_results($wpdb->prepare(
+        'SELECT c.reference, c.account, m.kind, m.subject, m.body, m.email_context, m.sent_at FROM ' . BOKUN_Messages::table('conversations') . ' c JOIN ' . BOKUN_Messages::table('messages') . " m ON m.conversation_id=c.id WHERE c.reference IN ($placeholders) AND m.trusted=1 AND m.review_reason='' AND m.kind IN ('customer','support') ORDER BY m.sent_at DESC, m.id DESC",
+        array_keys($by_reference)
+    ), ARRAY_A);
+    $accounts = BOKUN_Messages::accounts();
+    $viator = array();
+    foreach ((array) $rows as $row) {
+        if (!isset($accounts[$row['account']])) {
+            continue;
+        }
+        if ('customer' === $row['kind']) {
+            $context = json_decode((string) $row['email_context'], true);
+            $date = is_array($context) && !empty($context['Travel date/Pax']) ? bokun_viator_email_travel_date('Travel date/Pax: ' . $context['Travel date/Pax']) : '';
+        } else {
+            $date = bokun_viator_email_travel_date($row['body']);
+        }
+        if ('' === $date) {
+            continue;
+        }
+        foreach ($by_reference[$row['reference']] ?? array() as $id) {
+            // Rows are newest first: the first dated email per booking wins.
+            if (!isset($viator[$id]) && bokun_booking_belongs_to_message_account($id, $accounts[$row['account']])) {
+                $viator[$id] = array('date' => $date, 'at' => (int) strtotime($row['sent_at'] . ' UTC'));
+            }
+        }
+    }
+    $mismatches = array();
+    foreach ($viator as $id => $found) {
+        $start = get_post_time('U', true, $id);
+        if ($start && wp_date('Y-m-d', $start) !== $found['date']) {
+            $mismatches[$id] = $found;
+        }
+    }
+    return $mismatches;
+}
+
 add_action('wp_ajax_bokun_booking_message_history', 'bokun_booking_message_history_ajax');
 add_action('wp_ajax_nopriv_bokun_booking_message_history', 'bokun_booking_message_history_ajax');
 

@@ -896,6 +896,13 @@ if( !class_exists ( 'BOKUN_Shortcode' ) ) {
                 }, $query->posts));
             }
 
+            $viator_date_mismatches = array();
+            if ($user_can_send_message && function_exists('bokun_booking_viator_date_mismatches') && !empty($query->posts)) {
+                $viator_date_mismatches = bokun_booking_viator_date_mismatches(array_map(static function ($p) {
+                    return ($p instanceof WP_Post) ? $p->ID : (int) $p;
+                }, $query->posts));
+            }
+
             while ($query->have_posts()) {
                 $query->the_post();
 
@@ -1330,6 +1337,19 @@ if( !class_exists ( 'BOKUN_Shortcode' ) ) {
                                                     <?php endif; ?>
                                                     <?php if (!empty($start_time_display)) : ?>
                                                         <span class="bokun-booking-dashboard__time"><?php echo esc_html($start_time_display); ?></span>
+                                                    <?php endif; ?>
+                                                    <?php if (!$is_cancelled && !empty($viator_date_mismatches[$post_id])) :
+                                                        $viator_date = DateTimeImmutable::createFromFormat('!Y-m-d', $viator_date_mismatches[$post_id]['date'], wp_timezone());
+                                                    ?>
+                                                        <span class="bokun-booking-dashboard__date-mismatch" role="note" data-dashboard-date-mismatch>
+                                                            <?php
+                                                            echo esc_html(sprintf(
+                                                                /* translators: %s: the travel date in Viator's latest email. */
+                                                                __('Viator has %s. Update the date in Bókun.', 'BOKUN_txt_domain'),
+                                                                $viator_date ? wp_date(get_option('date_format'), $viator_date->getTimestamp()) : $viator_date_mismatches[$post_id]['date']
+                                                            ));
+                                                            ?>
+                                                        </span>
                                                     <?php endif; ?>
                                                 </dd>
                                             </div>
