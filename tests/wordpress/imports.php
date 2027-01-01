@@ -289,6 +289,95 @@ $booking['id'] = 999;
 import_fixture(array(import_http_response(array('items' => array($booking))), import_http_response(array('items' => array($booking)))));
 verify_import_case(is_wp_error(bokun_import_webhook_booking('126', microtime(true) + 40, 'TEST-125')), 'a code hint cannot import another booking ID even when its code matches');
 
+
+// Financial snapshot regression: these are synthetic data only. Check the
+// actual persisted booking and status update path, not just a formatting helper.
+$money_booking = $booking;
+$money_booking['id'] = 801;
+$money_booking['confirmationCode'] = 'TEST-MONEY-801';
+$money_booking['externalBookingReference'] = 'TEST-MONEY-OTA';
+$money_booking['channel'] = array('title' => 'Viator.com');
+$money_booking['seller'] = array('title' => 'Viator.com');
+$money_booking['productBookings'][0]['id'] = 802;
+$money_booking['productBookings'][0]['parentBookingId'] = 801;
+$money_booking['productBookings'][0]['channelId'] = 'OTA_VIATOR';
+$money_booking['productBookings'][0]['seller'] = array('title' => 'Viator.com');
+$money_booking['productBookings'][0]['status'] = 'CONFIRMED';
+$money_booking['productBookings'][0]['totalPriceAmount'] = 0;
+$money_booking['productBookings'][0]['customerInvoice'] = array('total' => 263.49, 'totalDue' => 263.49, 'currency' => 'EUR');
+$money_booking['productBookings'][0]['resellerInvoice'] = array('total' => 263.49, 'totalCommission' => 79.05, 'totalDue' => 184.44, 'totalSansCommission' => '184.44', 'currency' => 'EUR');
+$money_booking['productBookings'][0]['notes'] = array(array('type' => 'GENERAL', 'body' => 'Fixture details'), array('type' => 'FINANCE', 'body' => 'Viator amount: EUR 184.44'));
+bokun_save_bookings_as_posts(array($money_booking), 'api_1', false);
+$money_posts = get_posts(array('post_type' => 'bokun_booking', 'post_status' => 'any', 'meta_key' => '_confirmation_code', 'meta_value' => 'TEST-MONEY-801', 'fields' => 'ids'));
+$money_post_id = (int) ($money_posts[0] ?? 0);
+verify_import_case(1 === count($money_posts) && $money_post_id > 0, 'money fixture imports as one booking');
+verify_import_case('184.44' === get_post_meta($money_post_id, 'productBookings_0_resellerInvoice_totalDue', true) &&
+    '263.49' === get_post_meta($money_post_id, 'productBookings_0_resellerInvoice_total', true) &&
+    '79.05' === get_post_meta($money_post_id, 'productBookings_0_resellerInvoice_totalCommission', true) &&
+    '263.49' === get_post_meta($money_post_id, 'productBookings_0_customerInvoice_totalDue', true),
+    'invoice money retains cents while retaining distinct gross and commission');
+verify_import_case('Viator amount: EUR 184.44 (Bókun invoice)' === bokun_get_viator_amount_display($money_post_id), 'confirmed booking uses current net invoice due rather than product total or gross');
+$snapshot = get_post_meta($money_post_id, '_bokun_current_viator_invoice', true);
+verify_import_case(is_array($snapshot) && '184.44' === ($snapshot['amount'] ?? null) && 'EUR' === ($snapshot['currency'] ?? null) &&
+    'productBookings_0_resellerInvoice_totalDue' === ($snapshot['source'] ?? null) && ($snapshot['synced_at'] ?? 0) > 0, 'amount, source, currency and sync time are stored together');
+
+// Full cancellation with stale original note and customer invoice.
+$money_booking['productBookings'][0]['status'] = 'CANCELLED';
+$money_booking['productBookings'][0]['resellerInvoice']['totalDue'] = 0;
+bokun_save_bookings_as_posts(array($money_booking), 'api_1', false);
+verify_import_case('Viator amount: EUR 0.00 (Bókun invoice)' === bokun_get_viator_amount_display($money_post_id) &&
+    'Viator amount: EUR 184.44' === get_post_meta($money_post_id, 'productBookings_0_notes_1_body', true) &&
+    '263.49' === get_post_meta($money_post_id, 'productBookings_0_customerInvoice_totalDue', true), 'full cancellation uses source zero without changing historical note or customer invoice');
+
+// Nonzero fee is not silently zeroed by the cancellation flag.
+$money_booking['productBookings'][0]['resellerInvoice']['totalDue'] = '12.35';
+bokun_save_bookings_as_posts(array($money_booking), 'api_1', false);
+verify_import_case('Viator amount: EUR 12.35 (Bókun invoice)' === bokun_get_viator_amount_display($money_post_id), 'cancellation fee stays nonzero');
+$money_booking['productBookings'][0]['resellerInvoice']['currency'] = '';
+bokun_save_bookings_as_posts(array($money_booking), 'api_1', false);
+verify_import_case(!metadata_exists('post', $money_post_id, '_bokun_current_viator_invoice') &&
+    'Viator original amount: EUR 184.44 (current invoice unavailable)' === bokun_get_viator_amount_display($money_post_id), 'missing currency invalidates current snapshot, rather than showing stale current or false zero');
+unset($money_booking['productBookings'][0]['resellerInvoice']);
+bokun_save_bookings_as_posts(array($money_booking), 'api_1', false);
+verify_import_case(!metadata_exists('post', $money_post_id, '_bokun_current_viator_invoice') &&
+    'Viator original amount: EUR 184.44 (current invoice unavailable)' === bokun_get_viator_amount_display($money_post_id), 'omitted invoice stays unknown despite legacy numeric meta remaining');
+$money_booking['productBookings'][0]['resellerInvoice'] = array('totalDue' => 'invalid', 'currency' => 'EUR');
+bokun_save_bookings_as_posts(array($money_booking), 'api_1', false);
+verify_import_case(!metadata_exists('post', $money_post_id, '_bokun_current_viator_invoice'), 'malformed monetary data is never a verified zero');
+
+// Another account, with no finance note and a valid seller invoice.
+$money_booking['id'] = 803;
+$money_booking['confirmationCode'] = 'TEST-MONEY-803';
+$money_booking['productBookings'][0]['id'] = 804;
+$money_booking['productBookings'][0]['parentBookingId'] = 803;
+$money_booking['productBookings'][0]['status'] = 'CONFIRMED';
+$money_booking['productBookings'][0]['resellerInvoice'] = array('total' => 206.46, 'totalDue' => 206.46, 'currency' => 'EUR');
+$money_booking['productBookings'][0]['notes'] = array();
+bokun_save_bookings_as_posts(array($money_booking), 'api_2', false);
+$no_note_posts = get_posts(array('post_type' => 'bokun_booking', 'post_status' => 'any', 'meta_key' => '_confirmation_code', 'meta_value' => 'TEST-MONEY-803', 'fields' => 'ids'));
+$no_note_id = (int) ($no_note_posts[0] ?? 0);
+verify_import_case(1 === count($no_note_posts) && 'Viator amount: EUR 206.46 (Bókun invoice)' === bokun_get_viator_amount_display($no_note_id), 'other account uses current invoice even without any Viator finance note');
+$money_booking['productBookings'][] = $money_booking['productBookings'][0];
+bokun_save_bookings_as_posts(array($money_booking), 'api_2', false);
+verify_import_case('Viator amount: unavailable (current invoice not synced)' === bokun_get_viator_amount_display($no_note_id), 'a multi-product booking cannot imply the first line is the full amount');
+
+// Do not display a Viator amount for a non-Viator booking.
+$direct_booking = $money_booking;
+$direct_booking['id'] = 805;
+$direct_booking['confirmationCode'] = 'TEST-MONEY-DIRECT';
+$direct_booking['channel'] = array('title' => 'Direct');
+$direct_booking['seller'] = array('title' => 'Direct');
+$direct_booking['productBookings'] = array($money_booking['productBookings'][0]);
+$direct_booking['productBookings'][0]['id'] = 806;
+$direct_booking['productBookings'][0]['parentBookingId'] = 805;
+$direct_booking['productBookings'][0]['channelId'] = 'DIRECT';
+$direct_booking['productBookings'][0]['seller'] = array('title' => 'Direct');
+unset($direct_booking['productBookings'][0]['resellerInvoice']);
+bokun_save_bookings_as_posts(array($direct_booking), 'api_2', false);
+$direct_posts = get_posts(array('post_type' => 'bokun_booking', 'post_status' => 'any', 'meta_key' => '_confirmation_code', 'meta_value' => 'TEST-MONEY-DIRECT', 'fields' => 'ids'));
+verify_import_case(1 === count($direct_posts) && '' === bokun_get_viator_amount_display((int) $direct_posts[0]), 'non-Viator direct booking does not display a false Viator amount');
+verify_import_case(null === bokun_invoice_decimal(null) && null === bokun_invoice_decimal(INF) && null === bokun_invoice_decimal('NaN') && '0' === bokun_invoice_decimal(0), 'decimal parser distinguishes actual zero from invalid amounts');
+
 foreach ($import_test['checks'] as $label) {
     echo (in_array($label, $import_test['failures'], true) ? 'FAIL ' : 'PASS ') . $label . "\n";
 }
