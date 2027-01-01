@@ -1246,6 +1246,7 @@ function bokun_save_bookings_as_posts($bookings, $context = 'default', $reconcil
         $GLOBALS['bokun_import_in_progress'] = false;
 
         bokun_save_all_fields_as_meta($post_id, $booking);
+        bokun_save_viator_invoice_snapshot($post_id, $booking);
         bokun_save_meeting_point_meta($post_id, $booking, $context);
         process_price_categories_and_save($post_id, $booking);
         bokun_calculate_booking_status($post_id, $booking['productBookings'][0]['product']['title'] ?? '', $startDateTime);
@@ -1721,6 +1722,126 @@ function bokun_assign_alarm_status_taxonomy($post_id, $alarm_status) {
     wp_set_post_terms($post_id, [$term_name], $taxonomy, false);
 }
 
+/**
+ * Preserve a decimal value from the provider instead of truncating it to an
+ * integer. Reject non-decimal, malformed and non-finite amounts; "0" is valid.
+ * Keep numeric strings intact, and use JSON's locale-independent float form.
+ */
+function bokun_invoice_decimal($value) {
+    if (is_int($value)) {
+        $value = (string) $value;
+    } elseif (is_float($value) && is_finite($value)) {
+        $value = json_encode($value, JSON_PRESERVE_ZERO_FRACTION);
+    }
+    if (!is_string($value) || !preg_match('/^-?\d+(?:\.\d+)?$/D', $value) || !is_finite((float) $value)) {
+        return null;
+    }
+    return $value;
+}
+
+/** Exact channel identifiers observed in the Bókun booking data. */
+function bokun_is_viator_invoice_channel($values) {
+    foreach ($values as $value) {
+        if (is_string($value) && in_array(strtolower(trim($value)), array('ota_viator', 'viator.com', 'viator'), true)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Store a fresh, indivisible snapshot of the OTA's amount due to the seller.
+ * This is the Bókun reseller invoice, not a Viator settlement/refund receipt.
+ * The detail page shows the first product; do not present a single-product
+ * invoice as the whole amount for an ambiguous multi-product reservation.
+ * Missing/malformed source data invalidates the current snapshot, even if
+ * the legacy flattened fields or the original finance note are still present.
+ */
+function bokun_save_viator_invoice_snapshot($post_id, $booking) {
+    $products = $booking['productBookings'] ?? array();
+    $product = is_array($products) ? ($products[0] ?? array()) : array();
+    $is_viator = bokun_is_viator_invoice_channel(array(
+        $product['channelId'] ?? '', $booking['channel']['title'] ?? '',
+        $booking['seller']['title'] ?? '', $product['seller']['title'] ?? '',
+    ));
+    $invoice = $product['resellerInvoice'] ?? null;
+    $amount = is_array($invoice) ? bokun_invoice_decimal($invoice['totalDue'] ?? null) : null;
+    $currency = is_array($invoice) ? ($invoice['currency'] ?? null) : null;
+    if (!$is_viator || !is_array($products) || count($products) !== 1 || null === $amount ||
+        !is_string($currency) || !preg_match('/^[A-Z]{3}$/D', $currency)) {
+        delete_post_meta($post_id, '_bokun_current_viator_invoice');
+        return;
+    }
+
+    update_post_meta($post_id, '_bokun_current_viator_invoice', array(
+        'source' => 'productBookings_0_resellerInvoice_totalDue',
+        'amount' => $amount,
+        'currency' => $currency,
+        'synced_at' => time(),
+    ));
+}
+
+/** Render a monetary amount without using the incorrect product currency. */
+function bokun_format_invoice_amount($amount, $currency) {
+    // EUR/USD/GBP are two-decimal currencies; preserve other source precision
+    // rather than incorrectly assuming every currency has two minor units.
+    if (in_array($currency, array('EUR', 'USD', 'GBP'), true)) {
+        return number_format((float) $amount, 2, '.', '');
+    }
+    return $amount;
+}
+
+/** Read-only presentation; original finance notes are not current amounts. */
+function bokun_get_viator_amount_display($post_id) {
+    if (!bokun_is_viator_invoice_channel(array(
+        get_post_meta($post_id, 'productBookings_0_channelId', true),
+        get_post_meta($post_id, 'channel_title', true),
+        get_post_meta($post_id, 'seller_title', true),
+        get_post_meta($post_id, 'productBookings_0_seller_title', true),
+    ))) {
+        return '';
+    }
+
+    $snapshot = get_post_meta($post_id, '_bokun_current_viator_invoice', true);
+    if (is_array($snapshot) && 'productBookings_0_resellerInvoice_totalDue' === ($snapshot['source'] ?? null)) {
+        $amount = bokun_invoice_decimal($snapshot['amount'] ?? null);
+        $currency = $snapshot['currency'] ?? null;
+        if (null !== $amount && is_string($currency) && preg_match('/^[A-Z]{3}$/D', $currency)) {
+            return 'Viator amount: ' . $currency . ' ' . bokun_format_invoice_amount($amount, $currency) . ' (Bókun invoice)';
+        }
+    }
+
+    // Older bookings outside the refresh window may only have a historical
+    // note. Never silently substitute the potentially truncated invoice data.
+    $historical = array();
+    for ($i = 0; $i < 10; $i++) {
+        $note = get_post_meta($post_id, 'productBookings_0_notes_' . $i . '_body', true);
+        if (is_string($note) && preg_match('/^Viator amount:\s*([A-Z]{3})\s*(-?\d+(?:\.\d+)?)\s*$/iD', trim($note), $matches)) {
+            $amount = bokun_invoice_decimal($matches[2]);
+            $currency = strtoupper($matches[1]);
+            if (null !== $amount) {
+                $historical[] = $currency . ' ' . bokun_format_invoice_amount($amount, $currency);
+            }
+        }
+    }
+    $historical = array_unique($historical);
+    if (count($historical) === 1) {
+        return 'Viator original amount: ' . reset($historical) . ' (current invoice unavailable)';
+    }
+    return 'Viator amount: unavailable (current invoice not synced)';
+}
+
+/** Only render the current booking, never an arbitrary supplied post ID. */
+function bokun_current_viator_amount_shortcode() {
+    $post_id = get_the_ID();
+    if (!$post_id || 'bokun_booking' !== get_post_type($post_id) ||
+        !function_exists('bokun_access_can') || !bokun_access_can('view_bookings')) {
+        return '';
+    }
+    return esc_html(bokun_get_viator_amount_display($post_id));
+}
+add_shortcode('bokun_current_viator_amount', 'bokun_current_viator_amount_shortcode');
+
 // Function to save all fields of the booking as post meta
 function bokun_save_all_fields_as_meta($post_id, $data, $prefix = '') {
     foreach ($data as $key => $value) {
@@ -1731,6 +1852,14 @@ function bokun_save_all_fields_as_meta($post_id, $data, $prefix = '') {
         if (is_array($value) || is_object($value)) {
             bokun_save_all_fields_as_meta($post_id, (array)$value, $meta_key . '_');
         } else {
+            // Money is not an ID or a count. Preserve precise invoice values
+            // before the legacy numeric conversion; leave other fields alone.
+            if (preg_match('/^productBookings_\d+_(?:customerInvoice|resellerInvoice)_(?:total|totalDue|totalDiscount|totalSansDiscount|totalSansCommission|totalCommission)$/D', $meta_key)) {
+                $amount = bokun_invoice_decimal($value);
+                update_post_meta($post_id, $meta_key, null === $amount ? '' : $amount);
+                continue;
+            }
+
             // If the value is a JSON string, decode it
             if (is_string($value) && is_json($value)) {
                 $decoded_value = json_decode($value, true);
